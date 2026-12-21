@@ -32,7 +32,7 @@ members = ["merkel_backup_plugin"]
 
 [dependencies]
 log = "0.4"
-rusqlite = {version = "0.40", features = ["bundled", "fallible_uint"] }
+rusqlite = {version = "0.44", features = ["bundled", "fallible_uint"] }
 rand = {version = "0.10", default-features = false, features = ["sys_rng"] }
 reqwest = {version = "0.13", features=["blocking", "rustls", "charset"], default-features=false}
 hex = "0.4"
@@ -42,15 +42,15 @@ serde = { version = "1", features = ["derive"] }
 chrono = "0.4"
 base64 = "0.23"
 pbr = "1.1"
-nix = { version = "0.31", features = ["user", "fs"],  default-features=false }
+nix = { version = "0.32", features = ["user", "fs"],  default-features=false }
 libc = "0.2"
 rust-lzma = "0.6"
 crossbeam-channel = "0.5"
-itertools = "0.15"
+itertools = "0.16"
 hyper = {version="1", features =["http1", "server"] }
 tokio = {version="1", features = ["rt-multi-thread", "macros"]}
 sd-notify = "0.5"
-blake2 = "0.10"
+blake2 = "0.11"
 chacha20 = "0.10"
 digest = "0.11"
 cipher = "0.5"

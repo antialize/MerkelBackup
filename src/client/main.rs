@@ -8,7 +8,7 @@ mod shared;
 mod tombstone;
 mod visit;
 
-use blake2::{Digest, digest::generic_array::GenericArray};
+use blake2::Digest;
 use chrono::DateTime;
 use log::{debug, error};
 use shared::{Config, Error, Level, Secrets, check_response};
@@ -73,9 +73,8 @@ fn derive_secrets(password: &str) -> Secrets {
             hasher.update(&data[prev * W..(prev + 1) * W]);
             hasher.update(&data[o1 * W..(o1 + 1) * W]);
             hasher.update(&data[o2 * W..(o2 + 1) * W]);
-            hasher.finalize_into_reset(GenericArray::from_mut_slice(
-                &mut data[cur * W..(cur + 1) * W],
-            ));
+            let out = hasher.finalize_reset();
+            data[cur * W..(cur + 1) * W].copy_from_slice(&out);
             prev = cur;
         }
     }
