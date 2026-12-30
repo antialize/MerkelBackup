@@ -19,7 +19,6 @@ use abi_stable::std_types::RResult::ROk;
 use abi_stable::std_types::RSlice;
 use abi_stable::std_types::RStr;
 use abi_stable::std_types::RString;
-use blake2::Digest;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use log::debug;
 use log::error;
@@ -35,7 +34,7 @@ use rusqlite::{Connection, OptionalExtension, Statement, params};
 
 use merkel_backup_plugin::Result as PResult;
 
-const CHUNK_SIZE: u64 = 64 * 1024 * 1024;
+pub const CHUNK_SIZE: u64 = 64 * 1024 * 1024;
 // Chunks with an encrypted size below this threshold are deferred and sent
 // via the batch PUT /chunks/{bucket} endpoint instead of individual PUTs.
 // The server stores chunks below its own SMALL_SIZE in SQLite and larger ones
@@ -503,10 +502,7 @@ fn send_pending_batch(state: &mut State) -> Result<(), Error> {
 
 fn push_chunk(content: &[u8], state: &mut State) -> Result<String, Error> {
     let now = std::time::Instant::now();
-    let mut hasher = blake2::Blake2b::<digest::consts::U32>::new();
-    hasher.update(state.secrets.seed);
-    hasher.update(content);
-    let hash = hex::encode(hasher.finalize());
+    let hash = state.secrets.chunk_hash(content);
     let t0 = now.elapsed().as_millis();
     let hc = has_chunk(&hash, state, Some(content.len()))?;
     let t1 = now.elapsed().as_millis();

@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 use abi_stable::std_types::RStr;
 use clap::{Parser, Subcommand};
 mod backup;
+mod cache;
+mod edit;
+mod lease;
 mod shared;
 #[path = "../tombstone.rs"]
 mod tombstone;
@@ -112,6 +115,14 @@ struct Args {
     #[clap(short, long)]
     config: Option<std::path::PathBuf>,
 
+    /// Folder to cache downloaded data in, it stays encrypted
+    #[clap(long)]
+    cache_dir: Option<String>,
+
+    /// The maximal size of the cache in GiB
+    #[clap(long)]
+    cache_size: Option<u64>,
+
     #[clap(subcommand)]
     command: Commands,
 }
@@ -163,12 +174,54 @@ struct RootsCommand {
     /// Hostname to list roots from
     #[clap(long)]
     hostname: Option<String>,
+
+    /// Print one JSON object per root
+    #[clap(long)]
+    json: bool,
 }
 
 #[derive(Parser)]
 struct LsCommand {
     /// The root to list
     root: String,
+
+    /// Print one JSON object per entry
+    #[clap(long)]
+    json: bool,
+
+    /// Only list paths matching this glob, `*` does not match `/` but `**` does.
+    /// Can be given several times
+    #[clap(long = "match")]
+    patterns: Vec<String>,
+}
+
+#[derive(Parser)]
+struct ReplaceRootCommand {
+    /// Id of the root to change
+    root: u64,
+
+    /// The current hash of the root
+    #[clap(long)]
+    expect: String,
+}
+
+#[derive(Parser)]
+struct SwapRootCommand {
+    /// Id of the root to change
+    root: u64,
+
+    /// The current hash of the root
+    expected: String,
+
+    /// The hash the root should have
+    new: String,
+}
+
+#[derive(Parser)]
+struct WithLeaseCommand {
+    /// The command to run
+    #[clap(required = true, trailing_var_arg = true)]
+    command: Vec<String>,
 }
 
 #[derive(Parser)]
@@ -241,6 +294,16 @@ enum Commands {
     Cat(CatCommand),
     /// Compute blake2 Hash of entry
     Hash(HashCommand),
+    /// Write the content of a list of chunks, given as JSON on stdin, to stdout
+    Get,
+    /// Store the content of stdin and print its chunk list
+    Put,
+    /// Change entries of a root according to the JSON lines on stdin
+    ReplaceRoot(ReplaceRootCommand),
+    /// Point a root back at an earlier listing
+    SwapRoot(SwapRootCommand),
+    /// Run a command while holding the maintenance lease
+    WithLease(WithLeaseCommand),
 }
 
 fn parse_config() -> Result<(Config, Commands), Error> {
@@ -301,6 +364,13 @@ fn parse_config() -> Result<(Config, Commands), Error> {
         return Err(Error::Msg("No encryption key specified"));
     }
 
+    if let Some(v) = args.cache_dir {
+        config.cache_dir = v;
+    }
+    if let Some(v) = args.cache_size {
+        config.cache_size = v;
+    }
+
     if let Some(v) = args.server {
         config.server = v;
     }
@@ -338,42 +408,48 @@ fn parse_config() -> Result<(Config, Commands), Error> {
     Ok((config, args.command))
 }
 
-fn list_roots(host_name: Option<&str>, config: Config, secrets: Secrets) -> Result<(), Error> {
+fn list_roots(
+    host_name: Option<&str>,
+    json: bool,
+    config: Config,
+    secrets: Secrets,
+) -> Result<(), Error> {
     let client = reqwest::blocking::Client::new();
-    let url = format!("{}/roots/{}", config.server, hex::encode(secrets.bucket));
-    let res = check_response(&mut || {
-        client
-            .get(&url[..])
-            .basic_auth(&config.user, Some(&config.password))
-            .send()
-    })?;
-    println!("{:5} {:12} TIME", "ID", "HOST");
-
-    for row in res.text().expect("utf-8").split("\0\0") {
-        if row.is_empty() {
-            continue;
-        }
-        let ans: Vec<&str> = row.split('\0').collect();
-        let id: u64 = ans.first().ok_or(Error::MissingRow())?.parse()?;
-        let host: &str = ans.get(1).ok_or(Error::MissingRow())?;
-        let time: i64 = ans.get(2).ok_or(Error::MissingRow())?.parse()?;
+    if !json {
+        println!("{:5} {:12} TIME", "ID", "HOST");
+    }
+    for root in visit::roots(&config, &secrets, &client, None)?.iter() {
+        let root = root?;
         if let Some(name) = host_name
-            && name != host
+            && name != root.host
         {
             continue;
         }
-        println!(
-            "{:<5} {:12} {}",
-            id,
-            host,
-            DateTime::from_timestamp(time, 0).ok_or(Error::Msg("Invalid time"))?
-        );
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "id": root.id,
+                    "host": root.host,
+                    "time": root.time,
+                    "hash": root.hash,
+                })
+            );
+        } else {
+            println!(
+                "{:<5} {:12} {}",
+                root.id,
+                root.host,
+                DateTime::from_timestamp(root.time, 0).ok_or(Error::Msg("Invalid time"))?
+            );
+        }
     }
     Ok(())
 }
 
 fn delete_root(root: &str, config: Config, secrets: Secrets) -> Result<(), Error> {
     let client = reqwest::blocking::Client::new();
+    let lease = lease::Lease::obtain(&config, &secrets)?;
     match visit::roots(&config, &secrets, &client, Some(root))?
         .iter()
         .next()
@@ -387,8 +463,8 @@ fn delete_root(root: &str, config: Config, secrets: Secrets) -> Result<(), Error
                 root.id
             );
             check_response(&mut || {
-                client
-                    .delete(&url[..])
+                lease
+                    .apply(client.delete(&url[..]))
                     .basic_auth(&config.user, Some(&config.password))
                     .send()
             })?;
@@ -398,6 +474,16 @@ fn delete_root(root: &str, config: Config, secrets: Secrets) -> Result<(), Error
         }
     }
     Ok(())
+}
+
+/// Run a command while holding the lease, and return its exit code
+fn with_lease(command: &[String], config: Config, secrets: Secrets) -> Result<i32, Error> {
+    let lease = lease::Lease::obtain(&config, &secrets)?;
+    let status = std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .env(lease::LEASE_ENV, lease.token())
+        .status()?;
+    Ok(status.code().unwrap_or(1))
 }
 
 fn ping(config: Config, secrets: Secrets) -> Result<(), Error> {
@@ -464,7 +550,7 @@ fn main() -> Result<(), Error> {
             true
         }
         Commands::Roots(c) => {
-            list_roots(c.hostname.as_deref(), config, secrets)?;
+            list_roots(c.hostname.as_deref(), c.json, config, secrets)?;
             true
         }
         Commands::Du => {
@@ -476,10 +562,30 @@ fn main() -> Result<(), Error> {
             true
         }
         Commands::Ls(c) => {
-            visit::list_root(&c.root, config, secrets, &mut plugins)?;
+            edit::list_root(&c.root, c.json, &c.patterns, config, secrets, &mut plugins)?;
             true
         }
         Commands::Hash(c) => visit::run_hash(&c.root, c.patterns, config, secrets, &mut plugins)?,
+        Commands::Get => {
+            edit::get(config, secrets)?;
+            true
+        }
+        Commands::Put => {
+            edit::put(config, secrets)?;
+            true
+        }
+        Commands::ReplaceRoot(c) => {
+            edit::replace_root(c.root, &c.expect, config, secrets, &mut plugins)?;
+            true
+        }
+        Commands::SwapRoot(c) => {
+            edit::swap_root(c.root, &c.expected, &c.new, config, secrets, &mut plugins)?;
+            true
+        }
+        Commands::WithLease(c) => {
+            let code = with_lease(&c.command, config, secrets)?;
+            std::process::exit(code);
+        }
     };
     if !ok {
         std::process::exit(1);

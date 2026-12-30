@@ -5,6 +5,7 @@ use std::sync::RwLock;
 use std::sync::{Arc, Mutex};
 
 use crate::config::Config;
+use crate::lease::Leases;
 use crate::read_pool::ReadConnectionPool;
 
 #[derive(Default)]
@@ -64,6 +65,8 @@ pub struct State {
     /// Used by read-only handlers (has_chunks, get_chunk, get_status, get_roots, list_chunks).
     pub read_pool: Arc<ReadConnectionPool>,
     pub buckets: RwLock<HashMap<String, i64>>,
+    /// Only lock this while holding `conn`, see the `locked` function in the handler
+    pub leases: Mutex<Leases>,
     pub stat: Stat,
 }
 

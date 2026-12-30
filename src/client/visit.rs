@@ -1,4 +1,6 @@
 use crate::RestoreCommand;
+use crate::cache::Cache;
+use crate::lease::Lease;
 use crate::shared::{Config, EType, Error, Level, Secrets, check_response};
 use abi_stable::sabi_trait::TD_Opaque;
 use abi_stable::std_types::RResult::{RErr, ROk};
@@ -8,7 +10,7 @@ use chacha20::cipher::{KeyIvInit, StreamCipher};
 use chrono::DateTime;
 use itertools::Itertools;
 use log::{debug, error, info};
-use merkel_backup_plugin::{ParsedEnt, PluginBox, ReadContext, ReadContextRef, Result as PResult};
+use merkel_backup_plugin::{PluginBox, ReadContext, ReadContextRef, Result as PResult};
 use pbr::ProgressBar;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -17,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::time::SystemTime;
 
-struct Size {
+pub struct Size {
     bytes: u64,
 }
 
@@ -66,8 +68,27 @@ fn get_chunk(
     secrets: &Secrets,
     hash: &str,
 ) -> Result<Vec<u8>, Error> {
+    get_chunk_cached(client, config, secrets, None, hash)
+}
+
+/// Download a chunk, or take it from the cache, and check its content
+pub fn get_chunk_cached(
+    client: &mut reqwest::blocking::Client,
+    config: &Config,
+    secrets: &Secrets,
+    mut cache: Option<&mut Cache>,
+    hash: &str,
+) -> Result<Vec<u8>, Error> {
     if hash == "empty" {
         return Ok(Vec::new());
+    }
+    if let Some(cache) = cache.as_deref_mut()
+        && let Some(encrypted) = cache.get(hash)
+    {
+        match decrypt_chunk(secrets, hash, &encrypted) {
+            Ok(content) => return Ok(content),
+            Err(_) => cache.remove(hash),
+        }
     }
     let url = format!(
         "{}/chunks/{}/{}",
@@ -86,8 +107,16 @@ fn get_chunk(
 
     let len = res.content_length().unwrap_or(0);
     let mut encrypted = Vec::with_capacity(len as usize);
-    let len = res.read_to_end(&mut encrypted)?;
-    if len < 12 {
+    res.read_to_end(&mut encrypted)?;
+    let content = decrypt_chunk(secrets, hash, &encrypted)?;
+    if let Some(cache) = cache {
+        cache.put(hash, &encrypted);
+    }
+    Ok(content)
+}
+
+fn decrypt_chunk(secrets: &Secrets, hash: &str, encrypted: &[u8]) -> Result<Vec<u8>, Error> {
+    if encrypted.len() < 12 {
         return Err(Error::Msg("Missing nonce"));
     }
 
@@ -97,11 +126,7 @@ fn get_chunk(
     chacha20::ChaCha20::new(&secrets.key.into(), &nonce.into())
         .apply_keystream_b2b(&encrypted[12..], &mut content);
 
-    let mut hasher = blake2::Blake2b::<digest::consts::U32>::new();
-    hasher.update(secrets.seed);
-    hasher.update(&content);
-
-    if hex::encode(hasher.finalize()) != hash {
+    if secrets.chunk_hash(&content) != hash {
         Err(Error::InvalidHash())
     } else {
         Ok(content)
@@ -112,22 +137,23 @@ fn get_root(
     client: &mut reqwest::blocking::Client,
     config: &Config,
     secrets: &Secrets,
+    cache: Option<&mut Cache>,
     hash: &str,
 ) -> Result<String, Error> {
-    Ok(String::from_utf8(lzma::decompress(&get_chunk(
-        client, config, secrets, hash,
+    Ok(String::from_utf8(lzma::decompress(&get_chunk_cached(
+        client, config, secrets, cache, hash,
     )?)?)?)
 }
 
-struct Ent {
-    etype: EType,
-    path: std::path::PathBuf,
-    size: u64,
+pub struct Ent {
+    pub etype: EType,
+    pub path: std::path::PathBuf,
+    pub size: u64,
     st_mode: u32,
     uid: u32,
     gid: u32,
     mtime: i64,
-    chunks: Vec<String>,
+    pub chunks: Vec<String>,
 }
 
 fn row_entry(row: &str) -> Result<Option<Ent>, Error> {
@@ -162,7 +188,7 @@ fn row_entry(row: &str) -> Result<Option<Ent>, Error> {
     }))
 }
 
-enum ParsedEntry<'a> {
+pub enum ParsedEntry<'a> {
     None,
     Normal(Ent),
     Plugin {
@@ -172,7 +198,10 @@ enum ParsedEntry<'a> {
     },
 }
 
-fn parse_entry<'a>(row: &'a str, plugins: &'a mut [PluginBox]) -> Result<ParsedEntry<'a>, Error> {
+pub fn parse_entry<'a>(
+    row: &'a str,
+    plugins: &'a mut [PluginBox],
+) -> Result<ParsedEntry<'a>, Error> {
     if let Some(rem) = row.strip_prefix('@') {
         let (plugin, rem) = rem.split_once('\0').ok_or(Error::Msg("Plugin missing"))?;
         let (name, rem) = rem
@@ -633,7 +662,7 @@ pub fn disk_usage(
     );
 
     for root in root_vec.iter().rev() {
-        let v = match get_root(&mut client, &config, &secrets, root.hash) {
+        let v = match get_root(&mut client, &config, &secrets, None, root.hash) {
             Err(e) => {
                 error!("Bad root {}: {:?}", root.hash, e);
                 continue;
@@ -688,56 +717,7 @@ pub fn disk_usage(
     Ok(())
 }
 
-pub fn list_root(
-    root: &str,
-    config: Config,
-    secrets: Secrets,
-    plugins: &mut [PluginBox],
-) -> Result<(), Error> {
-    let mut client = reqwest::blocking::Client::new();
-    info!("{:4} {:<70} {:>10}", "Type", "Path", "Size",);
-    for root in roots(&config, &secrets, &client, Some(root))?.iter() {
-        let root = root?;
-        let v = match get_root(&mut client, &config, &secrets, root.hash) {
-            Err(e) => {
-                error!("Bad root {}: {:?}", root.hash, e);
-                continue;
-            }
-            Ok(v) => v,
-        };
-        for row in v.split("\0\0") {
-            match parse_entry(row, plugins) {
-                Ok(ParsedEntry::None) => {}
-                Ok(ParsedEntry::Plugin { plugin, line, .. }) => {
-                    match plugin.parse_ent(line.into()) {
-                        ROk(ParsedEnt {
-                            etype, name, size, ..
-                        }) => {
-                            let size = Size::from(size as u64);
-                            info!("{:4} {:<70} {:>10}", etype, name, size);
-                        }
-                        RErr(e) => {
-                            error!("Bad row '{row}`: {e:?}");
-                        }
-                    }
-                }
-                Ok(ParsedEntry::Normal(ent)) => {
-                    let etype = format!("{}", ent.etype);
-                    let size = Size::from(ent.size);
-                    info!(
-                        "{:4} {:<70} {:>10}",
-                        etype,
-                        ent.path.to_str().unwrap(),
-                        size
-                    );
-                }
-                Err(e) => error!("Bad row '{row}`: {e:?}"),
-            }
-        }
-    }
-    Ok(())
-}
-
+#[allow(clippy::too_many_arguments)]
 fn find_entries2<
     'a,
     Handler: FnMut(Root<'a>, ParsedEntry),
@@ -746,6 +726,7 @@ fn find_entries2<
     client: &mut reqwest::blocking::Client,
     config: &Config,
     secrets: &Secrets,
+    mut cache: Option<&mut Cache>,
     roots: &'a Roots<'a>,
     plugins: &mut [PluginBox],
     mut filter_root: Filter,
@@ -765,7 +746,7 @@ fn find_entries2<
             DateTime::from_timestamp(root.time, 0).ok_or(Error::Msg("Invalid time"))?
         );
 
-        let v = match get_root(client, config, secrets, root.hash) {
+        let v = match get_root(client, config, secrets, cache.as_deref_mut(), root.hash) {
             Err(e) => {
                 error!("Bad root {}: {:?}", root.hash, e);
                 ok = false;
@@ -820,6 +801,7 @@ fn find_entries<
         &mut client,
         config,
         secrets,
+        None,
         &roots,
         plugins,
         filter_root,
@@ -841,6 +823,7 @@ pub fn run_validate(
         &mut client,
         &config,
         &secrets,
+        None,
         &roots,
         plugins,
         |_| Ok(true),
@@ -1052,8 +1035,16 @@ pub fn run_prune(
         .as_secs() as i64;
 
     let client = reqwest::blocking::Client::new();
+    let mut listing_client = reqwest::blocking::Client::new();
+    let mut cache = Cache::from_config(&config)?;
 
-    let mut used: HashSet<String> = HashSet::new();
+    // Taken before listing anything and held to the end, so nothing else deletes or replaces
+    // data while we are working
+    let lease = if dry {
+        None
+    } else {
+        Some(Lease::obtain(&config, &secrets)?)
+    };
 
     info!("Fetching chunk list");
     let url = format!("{}/chunks/{}", config.server, hex::encode(secrets.bucket));
@@ -1066,14 +1057,23 @@ pub fn run_prune(
     })?
     .text()?;
 
+    let mut used: HashSet<String> = HashSet::new();
+    // Ids of deleted roots can be reused, so roots are identified by their hash too
+    let mut visited: HashSet<(u64, String)> = HashSet::new();
+    // Chunks must only be deleted if we know everything referenced by every root
+    let mut complete = true;
     let mut last_host_root_time = HashMap::new();
 
-    let (_, ok) = find_entries(
+    let all_roots = roots(&config, &secrets, &client, None)?;
+    let (_, ok) = find_entries2(
+        &mut listing_client,
         &config,
         &secrets,
-        None,
+        cache.as_mut(),
+        &all_roots,
         plugins,
         |root| {
+            visited.insert((root.id, root.hash.to_string()));
             let remove = if exponential {
                 // We visit roots in increasing time order
                 // Keep roots one for the last 12 days, the last 12 weeks
@@ -1110,7 +1110,7 @@ pub fn run_prune(
                     root.host,
                     DateTime::from_timestamp(root.time, 0).ok_or(Error::Msg("Invalid time"))?
                 );
-                if !dry {
+                if let Some(lease) = &lease {
                     let url = format!(
                         "{}/roots/{}/{}",
                         config.server,
@@ -1118,8 +1118,8 @@ pub fn run_prune(
                         root.id
                     );
                     check_response(&mut || {
-                        client
-                            .delete(&url[..])
+                        lease
+                            .apply(client.delete(&url[..]))
                             .timeout(Duration::from_secs(5 * 60))
                             .basic_auth(&config.user, Some(&config.password))
                             .send()
@@ -1130,30 +1130,33 @@ pub fn run_prune(
                 Ok(true)
             }
         },
-        |ent| match ent {
-            ParsedEntry::None => {}
-            ParsedEntry::Normal(ent) => {
-                if ent.etype == EType::Link || ent.etype == EType::Dir {
-                    return;
-                }
-                for chunk in ent.chunks.iter() {
-                    used.insert(chunk.to_owned());
-                }
-            }
-            ParsedEntry::Plugin { plugin, line, .. } => {
-                match plugin.parse_ent(line.into()).map_err(Error::Plugin) {
-                    ROk(v) => {
-                        for chunk in v.chunks.split(',') {
-                            used.insert(chunk.to_string());
-                        }
-                    }
-                    RErr(e) => {
-                        error!("Error visiting plugin entry: {e:?}");
-                    }
-                }
-            }
-        },
+        |_, ent| complete &= add_used(&mut used, ent),
     )?;
+    if !(ok && complete) {
+        return Err(Error::Msg(
+            "Not deleting any chunks, as not all roots could be read",
+        ));
+    }
+
+    // Reading all roots takes long, so new roots are only blocked while we handle those which
+    // have been added since
+    let freeze = lease.as_ref().map(Lease::freeze).transpose()?;
+    let new_roots = roots(&config, &secrets, &client, None)?;
+    let (_, ok) = find_entries2(
+        &mut listing_client,
+        &config,
+        &secrets,
+        cache.as_mut(),
+        &new_roots,
+        plugins,
+        |root| Ok(!visited.contains(&(root.id, root.hash.to_string()))),
+        |_, ent| complete &= add_used(&mut used, ent),
+    )?;
+    if !(ok && complete) {
+        return Err(Error::Msg(
+            "Not deleting any chunks, as not all roots could be read",
+        ));
+    }
 
     let mut total = 0;
     let mut removed_size = 0;
@@ -1174,9 +1177,9 @@ pub fn run_prune(
     }
 
     info!("Removing {} of {} chunks", remove.len(), total);
-    if dry {
-        return Ok(ok);
-    }
+    let Some(lease) = &lease else {
+        return Ok(true);
+    };
 
     let mut pb = if config.verbosity >= Level::Info {
         let mut pb = ProgressBar::new(removed_size);
@@ -1201,6 +1204,9 @@ pub fn run_prune(
                 data.push('\0');
             }
             data.push_str(chunk);
+            if let Some(cache) = &mut cache {
+                cache.remove(chunk);
+            }
         }
         if let Some(pb) = &mut pb {
             pb.message(&format!("Chunk {} / {}: ", last_idx, remove.len()));
@@ -1208,8 +1214,8 @@ pub fn run_prune(
         let url = format!("{}/chunks/{}", config.server, hex::encode(secrets.bucket));
 
         match check_response(&mut || {
-            client
-                .delete(&url[..])
+            lease
+                .apply(client.delete(&url[..]))
                 .timeout(Duration::from_secs(5 * 60))
                 .basic_auth(&config.user, Some(&config.password))
                 .body(data.clone())
@@ -1228,7 +1234,32 @@ pub fn run_prune(
     if let Some(pb) = &mut pb {
         pb.finish();
     }
-    Ok(ok)
+    drop(freeze);
+    lease.cleanup()?;
+    Ok(true)
+}
+
+/// Add the chunks referenced by an entry to `used`, returns false if the entry is not understood
+fn add_used(used: &mut HashSet<String>, ent: ParsedEntry) -> bool {
+    match ent {
+        ParsedEntry::None => true,
+        ParsedEntry::Normal(ent) => {
+            if ent.etype != EType::Link && ent.etype != EType::Dir {
+                used.extend(ent.chunks);
+            }
+            true
+        }
+        ParsedEntry::Plugin { plugin, line, .. } => match plugin.parse_ent(line.into()) {
+            ROk(v) => {
+                used.extend(v.chunks.split(',').map(str::to_string));
+                true
+            }
+            RErr(e) => {
+                error!("Error visiting plugin entry: {e:?}");
+                false
+            }
+        },
+    }
 }
 
 fn hash_ent(ent: &Ent, config: &Config, secrets: &Secrets) -> Result<String, Error> {
