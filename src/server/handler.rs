@@ -8,8 +8,9 @@ use rand::TryRng;
 use rand::rngs::SysRng;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
-use std::fmt::Write;
-use std::sync::Arc;
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
@@ -157,17 +158,8 @@ fn chunk_path(data_dir: &str, bucket: &str, chunk: &str) -> String {
     )
 }
 
-/// Write a large chunk to disk via a temp file + atomic rename and record it in the DB.
-/// Uses INSERT OR IGNORE so callers that have already verified non-existence and callers
-/// that haven't are both safe. Returns true if a new row was inserted.
-fn store_chunk_on_disk(
-    conn: &mut rusqlite::Connection,
-    config: &Config,
-    bucket: &str,
-    bucket_id: i64,
-    hash: &str,
-    data: &[u8],
-) -> Result<bool> {
+/// Write data for a large chunk to a temp file and fsync it. This does not need the writer lock.
+fn write_temp_chunk(config: &Config, bucket: &str, hash: &str, data: &[u8]) -> Result<String> {
     std::fs::create_dir_all(format!("{}/data/upload/{}", config.data_dir, bucket))
         .map_err(|_| Error::Server("Could not create upload folder"))?;
     let temp_path = format!(
@@ -177,28 +169,50 @@ fn store_chunk_on_disk(
         hash,
         SysRng.try_next_u64()?
     );
-    std::fs::write(&temp_path, data).map_err(|_| Error::Server("Write failed"))?;
-    std::fs::create_dir_all(format!(
-        "{}/data/{}/{}",
-        config.data_dir,
-        bucket,
-        &hash[..2]
-    ))
-    .map_err(|_| Error::Server("Could not create bucket folder"))?;
-    let inserted = conn.execute(
-        "INSERT OR IGNORE INTO chunks (bucket, hash, size, time, has_content) \
-         VALUES (?, ?, ?, strftime('%s', 'now'), FALSE)",
-        params![bucket_id, hash, data.len() as i64],
-    )?;
-    if inserted > 0 {
-        if std::fs::rename(&temp_path, chunk_path(&config.data_dir, bucket, hash)).is_err() {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(Error::Server("Move failed"));
-        }
-    } else {
+    let written = std::fs::File::create(&temp_path).and_then(|mut file| {
+        file.write_all(data)?;
+        file.sync_all()
+    });
+    if written.is_err() {
         let _ = std::fs::remove_file(&temp_path);
+        return Err(Error::Server("Write failed"));
     }
-    Ok(inserted > 0)
+    Ok(temp_path)
+}
+
+/// Move a temp file into place and then record it in the DB, so a row always implies that the
+/// data is stored. Returns true if a new row was inserted. The writer lock must be held.
+fn commit_chunk_file(
+    conn: &mut rusqlite::Connection,
+    config: &Config,
+    bucket: &str,
+    bucket_id: i64,
+    hash: &str,
+    size: usize,
+    temp_path: &str,
+) -> Result<bool> {
+    let result = (|| {
+        if do_check_chunk_exists(conn, bucket_id, hash)? {
+            return Ok(false);
+        }
+        let path = chunk_path(&config.data_dir, bucket, hash);
+        let dir = format!("{}/data/{}/{}", config.data_dir, bucket, &hash[..2]);
+        std::fs::create_dir_all(&dir)
+            .map_err(|_| Error::Server("Could not create bucket folder"))?;
+        std::fs::rename(temp_path, path).map_err(|_| Error::Server("Move failed"))?;
+        std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| Error::Server("Sync failed"))?;
+        conn.execute(
+            "INSERT INTO chunks (bucket, hash, size, time, has_content) \
+             VALUES (?, ?, ?, strftime('%s', 'now'), FALSE)",
+            params![bucket_id, hash, size as i64],
+        )?;
+        Ok(true)
+    })();
+    // A no-op if the file was moved into place
+    let _ = std::fs::remove_file(temp_path);
+    result
 }
 
 /// Put a chunk into the chunk archive
@@ -266,6 +280,10 @@ async fn handle_put_chunk(
         tryfut!(
             tokio::task::spawn_blocking(move || -> crate::error::Result<()> {
                 let mut conn = state2.conn.lock().unwrap();
+                // Someone else may have stored it while we received the content
+                if do_check_chunk_exists(&mut conn, bucket_id, &chunk2)? {
+                    return Ok(());
+                }
                 let tx = conn.transaction()?;
                 tx.execute(
                     "INSERT INTO chunks (bucket, hash, size, time, has_content) VALUES (?, ?, ?, strftime('%s', 'now'), TRUE)",
@@ -292,13 +310,15 @@ async fn handle_put_chunk(
         let chunk2 = chunk.clone();
         tryfut!(
             tokio::task::spawn_blocking(move || {
-                store_chunk_on_disk(
+                let temp_path = write_temp_chunk(&state2.config, &bucket2, &chunk2, &v)?;
+                commit_chunk_file(
                     &mut state2.conn.lock().unwrap(),
                     &state2.config,
                     &bucket2,
                     bucket_id,
                     &chunk2,
-                    &v,
+                    v.len(),
+                    &temp_path,
                 )
             })
             .await
@@ -625,13 +645,7 @@ async fn handle_put_chunks(
     let bucket2 = bucket.clone();
     let (already_there, small_inserted, large_inserted) = tryfut!(
         tokio::task::spawn_blocking(move || {
-            do_put_chunks(
-                &mut state2.conn.lock().unwrap(),
-                &state2.config,
-                &bucket2,
-                bucket_id,
-                &v,
-            )
+            do_put_chunks(&state2.conn, &state2.config, &bucket2, bucket_id, &v)
         })
         .await
         .map_err(|_| crate::error::Error::Server("blocking task panicked"))
@@ -659,7 +673,7 @@ async fn handle_put_chunks(
 }
 
 fn do_put_chunks(
-    conn: &mut rusqlite::Connection,
+    writer: &Mutex<rusqlite::Connection>,
     config: &Config,
     bucket: &str,
     bucket_id: i64,
@@ -694,12 +708,13 @@ fn do_put_chunks(
         });
     }
 
-    // Second pass: insert.  Small chunks go into the DB in one transaction.
-    // Large chunks are written to disk then recorded individually (matching
-    // handle_put_chunk's write-then-rename approach).
+    // Second pass: find the missing chunks.  Small chunks go into the DB in one transaction.
+    // Large chunks are written to temp files without holding the writer lock and then
+    // committed individually (matching handle_put_chunk).
     let mut small: Vec<&ChunkRecord> = Vec::new();
     let mut large: Vec<&ChunkRecord> = Vec::new();
     {
+        let conn = writer.lock().unwrap();
         let mut exists_stmt = conn.prepare("SELECT id FROM chunks WHERE bucket=? AND hash=?")?;
         for rec in &records {
             // Check existence once so we can skip both DB and disk work.
@@ -715,9 +730,14 @@ fn do_put_chunks(
                 }
             }
         }
-        // `exists_stmt` dropped here, releasing the borrow on `conn`.
     }
 
+    let mut temp_paths = Vec::with_capacity(large.len());
+    for rec in &large {
+        temp_paths.push(write_temp_chunk(config, bucket, &rec.hash, rec.data)?);
+    }
+
+    let mut conn = writer.lock().unwrap();
     let mut small_inserted = 0;
     let mut large_inserted = 0;
 
@@ -725,9 +745,11 @@ fn do_put_chunks(
     if !small.is_empty() {
         let tx = conn.transaction()?;
         for rec in &small {
+            // Someone else may have stored it since the first check
             let inserted = tx.execute(
-                "INSERT OR IGNORE INTO chunks (bucket, hash, size, time, has_content) \
-                 VALUES (?, ?, ?, strftime('%s', 'now'), TRUE)",
+                "INSERT INTO chunks (bucket, hash, size, time, has_content) \
+                 SELECT ?1, ?2, ?3, strftime('%s', 'now'), TRUE \
+                 WHERE NOT EXISTS (SELECT 1 FROM chunks WHERE bucket=?1 AND hash=?2)",
                 params![bucket_id, rec.hash, rec.size as i64],
             )?;
             if inserted > 0 {
@@ -742,9 +764,11 @@ fn do_put_chunks(
         tx.commit()?;
     }
 
-    // Insert large chunks via temp-file + rename.
-    for rec in &large {
-        if store_chunk_on_disk(conn, config, bucket, bucket_id, &rec.hash, rec.data)? {
+    // Move large chunks into place.
+    for (rec, temp_path) in large.iter().zip(&temp_paths) {
+        if commit_chunk_file(
+            &mut conn, config, bucket, bucket_id, &rec.hash, rec.size, temp_path,
+        )? {
             large_inserted += 1;
         }
     }

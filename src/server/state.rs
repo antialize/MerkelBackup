@@ -175,6 +175,9 @@ pub fn setup_db(conf: &Config) -> Connection {
     // corruption, and avoids an fsync per commit. Only meaningful on the writer.
     conn.pragma_update(None, "synchronous", "NORMAL")
         .expect("Cannot set synchronous");
+    // Overwrite deleted data, so it does not linger in free pages
+    conn.pragma_update(None, "secure_delete", "ON")
+        .expect("Cannot set secure_delete");
 
     trace!("Creating buckets table");
     // Maps a bucket to a small integer id, so the huge chunks table and its index (and the
