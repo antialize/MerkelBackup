@@ -2,9 +2,11 @@
 #![allow(non_camel_case_types)]
 #![allow(non_local_definitions)]
 
+mod legacy;
+
 use abi_stable::{
     RMut, StableAbi,
-    library::{LibraryError, RootModule},
+    library::{LibraryError, RootModule, lib_header_from_path},
     package_version_strings, sabi_trait,
     sabi_types::VersionStrings,
     std_types::{RBox, RBoxError, RCowStr, ROption, RResult, RStr, RString, RVec},
@@ -119,6 +121,17 @@ pub trait Plugin {
 
     /// Hash of an entry
     fn hash_ent<'a>(&mut self, ent_line: RStr<'a>, context: ReadContextRef) -> Result<RString>;
+
+    /// Return `ent_line` changed to refer to `chunks`, a comma separated list of chunk
+    /// hashes holding `size` bytes in total
+    ///
+    /// Only needed if the content of the plugin's entries has to be rewritten, the default
+    /// implementation fails
+    fn rewrite_ent(&mut self, _ent_line: RStr, _chunks: RStr, _size: i64) -> Result<RString> {
+        RResult::RErr(RBoxError::from_fmt(
+            &"This plugin does not support rewriting entries",
+        ))
+    }
 }
 
 /// Owned Box of [Plugin]
@@ -140,9 +153,33 @@ impl RootModule for PluginLib_Ref {
     const VERSION_STRINGS: VersionStrings = package_version_strings!();
 }
 
-/// Load a plugin from the given directory
-pub fn load_plugin(
-    directory: &std::path::Path,
-) -> std::result::Result<PluginLib_Ref, LibraryError> {
-    PluginLib_Ref::load_from_file(directory)
+/// A loaded plugin library
+pub enum PluginLibrary {
+    Current(PluginLib_Ref),
+    /// Built before [Plugin::rewrite_ent] was added
+    Legacy(legacy::PluginLib_Ref),
+}
+
+impl PluginLibrary {
+    /// Construct the plugin from its configuration
+    pub fn new_plugin(&self, config: RStr) -> Result<PluginBox> {
+        match self {
+            PluginLibrary::Current(lib) => lib.new_plugin()(config),
+            PluginLibrary::Legacy(lib) => lib.new_plugin()(config).map(legacy::upgrade),
+        }
+    }
+}
+
+/// Load a plugin from the given library file
+pub fn load_plugin(path: &std::path::Path) -> std::result::Result<PluginLibrary, LibraryError> {
+    // Not RootModule::load_from_file, which returns the first library loaded on every later call
+    let header = lib_header_from_path(path)?;
+    match header.init_root_module::<PluginLib_Ref>() {
+        Ok(lib) => Ok(PluginLibrary::Current(lib)),
+        Err(e @ LibraryError::AbiInstability(_)) => header
+            .init_root_module::<legacy::PluginLib_Ref>()
+            .map(PluginLibrary::Legacy)
+            .map_err(|_| e),
+        Err(e) => Err(e),
+    }
 }

@@ -437,7 +437,7 @@ fn main() -> Result<(), Error> {
                 std::process::exit(1);
             }
         };
-        let plugin = match lib.new_plugin()(RStr::from_str(&config)) {
+        let plugin = match lib.new_plugin(RStr::from_str(&config)) {
             abi_stable::std_types::RResult::ROk(v) => v,
             abi_stable::std_types::RResult::RErr(e) => {
                 error!("Failed loading plugin from {}: {e:?}", plugin.file);
