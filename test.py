@@ -16,10 +16,13 @@
 #    and then re-created with the same content must be re-uploaded, not skipped).
 # 8. Erases rows and a folder from old roots with the commands for rewriting
 #    them, checking access control, undo and that prune removes the old data.
+#    Then backs up while pruning, checking that no broken root is stored.
 # 9. Prunes everything with --age 0 (deletes all roots and chunks), terminates
 #    the server, then asserts that the remaining on-disk data is under 1 MB.
 # 10. Cleans up the temp directory in a finally block regardless of failures.
 import base64
+import http.client
+import http.server
 import json
 import subprocess
 import sys
@@ -293,6 +296,107 @@ cache_dir="%s"
     expect_failure(swap_back + [roots()[0]["hash"], old["hash"]], "missing")
     for root in roots():
         subprocess.check_call(admin + ["delete-root", str(root["id"])])
+
+
+def test_backup_during_prune(test_dir, client_config, server_lines):
+    """A backup which overlaps a prune must not store a root referring to deleted chunks."""
+    client = "target/release/mbackup"
+    src = os.path.join(test_dir, "overlap")
+    os.mkdir(src)
+    admin = [client, "-c", client_config, "--user", "admin", "--password", "hunter3"]
+    restore = [client, "-c", client_config, "--user", "restore", "--password", "hunter2"]
+    held, release = threading.Event(), threading.Event()
+
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        """Forwards to the server, but holds the first new root until released."""
+
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def forward(self):
+            body = self.rfile.read(int(self.headers.get("content-length", 0)))
+            if self.command == "PUT" and self.path.startswith("/roots/") and not held.is_set():
+                held.set()
+                release.wait(60)
+            upstream = http.client.HTTPConnection("127.0.0.1", 31782)
+            headers = {k: v for k, v in self.headers.items() if k.lower() != "host"}
+            upstream.request(self.command, self.path, body, headers)
+            response = upstream.getresponse()
+            data = response.read()
+            self.send_response(response.status)
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(data)
+
+        do_GET = do_PUT = do_POST = do_HEAD = forward
+
+    def write(name, text):
+        with open(os.path.join(src, name), "w") as fi:
+            fi.write(text)
+
+    def backup_overlapping(meanwhile):
+        """Back up, running `meanwhile` just before the root is stored."""
+        held.clear()
+        release.clear()
+        process = subprocess.Popen(
+            [client, "-c", client_config, "--server", "http://127.0.0.1:31783", "backup",
+             "--hostname", "overlap", "--cache-db", os.path.join(test_dir, "overlap-cache.db"),
+             "--dir", src],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            if not held.wait(60):
+                raise Exception("The backup did not store a root")
+            meanwhile()
+        finally:
+            release.set()
+            out = process.communicate(timeout=120)[0].decode(errors="replace")
+            print(out.removesuffix("\n"), flush=True)
+        if process.returncode != 0:
+            raise Exception("The backup failed")
+        subprocess.check_call(restore + ["validate", "--full"])
+        return out
+
+    def root_count():
+        out = subprocess.run(admin + ["roots", "--json", "--hostname", "overlap"], stdout=subprocess.PIPE, check=True)
+        return len(out.stdout.splitlines())
+
+    def prune_and_change():
+        subprocess.check_call(admin + ["prune"])
+        write("live", "version 2, changed while backing up")
+
+    def prune_unrelated():
+        subprocess.run(admin + ["put"], input=b"not part of any backup", check=True)
+        subprocess.check_call(admin + ["prune"])
+
+    write("stable", "unchanged")
+    write("live", "version 1")
+    proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 31783), Proxy)
+    proxy.daemon_threads = True
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    try:
+        # The prune deletes what has just been uploaded, so the backup has to start over
+        out = backup_overlapping(prune_and_change)
+        if "the root was not stored" not in out or root_count() != 1:
+            raise Exception("A root referring to deleted chunks was stored")
+
+        # Everything this backup uses is kept by the root above, so its root can be stored as is
+        out = backup_overlapping(prune_unrelated)
+        if "storing its root" not in out or root_count() != 2:
+            raise Exception("The root of the unaffected backup was not stored")
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+
+    # Also clients which do not tell what they are synced to must have uploaded the listing
+    bucket = next(line.split("put root ")[1].split("/")[0] for line in server_lines if "put root " in line)
+    status, _ = http_status("PUT", f"/roots/{bucket}/overlap", "backup", "hunter1", body=("0" * 64).encode())
+    if status != 412:
+        raise Exception(f"Storing a root without a listing gave {status}")
 
 
 def main():
@@ -646,6 +750,7 @@ cache_db="%s"
         )
 
         test_rewriting_roots(test_dir, client_config, server_data, server_lines)
+        test_backup_during_prune(test_dir, client_config, server_lines)
 
         # Delete all the content
         subprocess.check_call(

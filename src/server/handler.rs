@@ -1377,6 +1377,17 @@ async fn handle_put_root(
 
     state.stat.put_root_count.inc();
 
+    // The deletion sequence number the client's cache was synced to when it started. Older clients
+    // do not send it.
+    let synced: Option<i64> = match req.headers().get(DELETED_SEQ_HEADER) {
+        Some(v) => Some(tryfut!(
+            v.to_str().unwrap_or_default().parse(),
+            StatusCode::BAD_REQUEST,
+            "Bad sequence number"
+        )),
+        None => None,
+    };
+
     let mut body = req.into_body();
     let mut v = Vec::new();
     while let Some(chunk) = body.frame().await {
@@ -1400,12 +1411,36 @@ async fn handle_put_root(
     let bucket2 = bucket.clone();
     let host2 = host.clone();
     let inserted = tryfut!(
-        locked(&state, move |_, conn, leases| {
+        locked(&state, move |state, conn, leases| {
             if leases.is_frozen(&bucket2, Instant::now()) {
                 // Clients retry on this status
                 return Ok(Err((
                     StatusCode::SERVICE_UNAVAILABLE,
                     "Bucket is frozen for maintenance",
+                )));
+            }
+            let bucket_id = lookup_bucket(state, &bucket2);
+            // The client may refer to chunks which have been deleted since it saw them
+            if let Some(synced) = synced {
+                let latest = match bucket_id {
+                    Some(bucket_id) => do_delete_status(conn, bucket_id)?.0,
+                    None => 0,
+                };
+                if latest != synced {
+                    return Ok(Err((
+                        StatusCode::CONFLICT,
+                        "Chunks have been deleted since the backup started",
+                    )));
+                }
+            }
+            let stored = match bucket_id {
+                Some(bucket_id) => chunk_is_stored(conn, &state.config, &bucket2, bucket_id, &s)?,
+                None => false,
+            };
+            if !stored {
+                return Ok(Err((
+                    StatusCode::PRECONDITION_FAILED,
+                    "The listing is not stored",
                 )));
             }
             conn.execute(
@@ -1487,6 +1522,9 @@ async fn handle_delete_root(
 
 /// The header carrying the token of a maintenance lease
 const LEASE_HEADER: &str = "X-Mbackup-Lease";
+
+/// The header of a new root carrying the deletion sequence number the client is synced to
+const DELETED_SEQ_HEADER: &str = "X-Mbackup-Deleted-Seq";
 
 /// The status and message to reject a request with
 type Rejection = (StatusCode, &'static str);
