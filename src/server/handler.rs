@@ -8,13 +8,15 @@ use rand::TryRng;
 use rand::rngs::SysRng;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
-use std::fmt::Write;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
 use crate::config::{AccessType, Config, SMALL_SIZE};
 use crate::error::{Error, ResponseFuture, Result};
+use crate::lease::Leases;
 use crate::state::State;
 
 /// Print an error to the terminal and return a future describing the error
@@ -157,17 +159,8 @@ fn chunk_path(data_dir: &str, bucket: &str, chunk: &str) -> String {
     )
 }
 
-/// Write a large chunk to disk via a temp file + atomic rename and record it in the DB.
-/// Uses INSERT OR IGNORE so callers that have already verified non-existence and callers
-/// that haven't are both safe. Returns true if a new row was inserted.
-fn store_chunk_on_disk(
-    conn: &mut rusqlite::Connection,
-    config: &Config,
-    bucket: &str,
-    bucket_id: i64,
-    hash: &str,
-    data: &[u8],
-) -> Result<bool> {
+/// Write data for a large chunk to a temp file and fsync it. This does not need the writer lock.
+fn write_temp_chunk(config: &Config, bucket: &str, hash: &str, data: &[u8]) -> Result<String> {
     std::fs::create_dir_all(format!("{}/data/upload/{}", config.data_dir, bucket))
         .map_err(|_| Error::Server("Could not create upload folder"))?;
     let temp_path = format!(
@@ -177,28 +170,50 @@ fn store_chunk_on_disk(
         hash,
         SysRng.try_next_u64()?
     );
-    std::fs::write(&temp_path, data).map_err(|_| Error::Server("Write failed"))?;
-    std::fs::create_dir_all(format!(
-        "{}/data/{}/{}",
-        config.data_dir,
-        bucket,
-        &hash[..2]
-    ))
-    .map_err(|_| Error::Server("Could not create bucket folder"))?;
-    let inserted = conn.execute(
-        "INSERT OR IGNORE INTO chunks (bucket, hash, size, time, has_content) \
-         VALUES (?, ?, ?, strftime('%s', 'now'), FALSE)",
-        params![bucket_id, hash, data.len() as i64],
-    )?;
-    if inserted > 0 {
-        if std::fs::rename(&temp_path, chunk_path(&config.data_dir, bucket, hash)).is_err() {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(Error::Server("Move failed"));
-        }
-    } else {
+    let written = std::fs::File::create(&temp_path).and_then(|mut file| {
+        file.write_all(data)?;
+        file.sync_all()
+    });
+    if written.is_err() {
         let _ = std::fs::remove_file(&temp_path);
+        return Err(Error::Server("Write failed"));
     }
-    Ok(inserted > 0)
+    Ok(temp_path)
+}
+
+/// Move a temp file into place and then record it in the DB, so a row always implies that the
+/// data is stored. Returns true if a new row was inserted. The writer lock must be held.
+fn commit_chunk_file(
+    conn: &mut rusqlite::Connection,
+    config: &Config,
+    bucket: &str,
+    bucket_id: i64,
+    hash: &str,
+    size: usize,
+    temp_path: &str,
+) -> Result<bool> {
+    let result = (|| {
+        if do_check_chunk_exists(conn, bucket_id, hash)? {
+            return Ok(false);
+        }
+        let path = chunk_path(&config.data_dir, bucket, hash);
+        let dir = format!("{}/data/{}/{}", config.data_dir, bucket, &hash[..2]);
+        std::fs::create_dir_all(&dir)
+            .map_err(|_| Error::Server("Could not create bucket folder"))?;
+        std::fs::rename(temp_path, path).map_err(|_| Error::Server("Move failed"))?;
+        std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|_| Error::Server("Sync failed"))?;
+        conn.execute(
+            "INSERT INTO chunks (bucket, hash, size, time, has_content) \
+             VALUES (?, ?, ?, strftime('%s', 'now'), FALSE)",
+            params![bucket_id, hash, size as i64],
+        )?;
+        Ok(true)
+    })();
+    // A no-op if the file was moved into place
+    let _ = std::fs::remove_file(temp_path);
+    result
 }
 
 /// Put a chunk into the chunk archive
@@ -266,6 +281,10 @@ async fn handle_put_chunk(
         tryfut!(
             tokio::task::spawn_blocking(move || -> crate::error::Result<()> {
                 let mut conn = state2.conn.lock().unwrap();
+                // Someone else may have stored it while we received the content
+                if do_check_chunk_exists(&mut conn, bucket_id, &chunk2)? {
+                    return Ok(());
+                }
                 let tx = conn.transaction()?;
                 tx.execute(
                     "INSERT INTO chunks (bucket, hash, size, time, has_content) VALUES (?, ?, ?, strftime('%s', 'now'), TRUE)",
@@ -292,13 +311,15 @@ async fn handle_put_chunk(
         let chunk2 = chunk.clone();
         tryfut!(
             tokio::task::spawn_blocking(move || {
-                store_chunk_on_disk(
+                let temp_path = write_temp_chunk(&state2.config, &bucket2, &chunk2, &v)?;
+                commit_chunk_file(
                     &mut state2.conn.lock().unwrap(),
                     &state2.config,
                     &bucket2,
                     bucket_id,
                     &chunk2,
-                    &v,
+                    v.len(),
+                    &temp_path,
                 )
             })
             .await
@@ -625,13 +646,7 @@ async fn handle_put_chunks(
     let bucket2 = bucket.clone();
     let (already_there, small_inserted, large_inserted) = tryfut!(
         tokio::task::spawn_blocking(move || {
-            do_put_chunks(
-                &mut state2.conn.lock().unwrap(),
-                &state2.config,
-                &bucket2,
-                bucket_id,
-                &v,
-            )
+            do_put_chunks(&state2.conn, &state2.config, &bucket2, bucket_id, &v)
         })
         .await
         .map_err(|_| crate::error::Error::Server("blocking task panicked"))
@@ -659,7 +674,7 @@ async fn handle_put_chunks(
 }
 
 fn do_put_chunks(
-    conn: &mut rusqlite::Connection,
+    writer: &Mutex<rusqlite::Connection>,
     config: &Config,
     bucket: &str,
     bucket_id: i64,
@@ -694,12 +709,13 @@ fn do_put_chunks(
         });
     }
 
-    // Second pass: insert.  Small chunks go into the DB in one transaction.
-    // Large chunks are written to disk then recorded individually (matching
-    // handle_put_chunk's write-then-rename approach).
+    // Second pass: find the missing chunks.  Small chunks go into the DB in one transaction.
+    // Large chunks are written to temp files without holding the writer lock and then
+    // committed individually (matching handle_put_chunk).
     let mut small: Vec<&ChunkRecord> = Vec::new();
     let mut large: Vec<&ChunkRecord> = Vec::new();
     {
+        let conn = writer.lock().unwrap();
         let mut exists_stmt = conn.prepare("SELECT id FROM chunks WHERE bucket=? AND hash=?")?;
         for rec in &records {
             // Check existence once so we can skip both DB and disk work.
@@ -715,9 +731,14 @@ fn do_put_chunks(
                 }
             }
         }
-        // `exists_stmt` dropped here, releasing the borrow on `conn`.
     }
 
+    let mut temp_paths = Vec::with_capacity(large.len());
+    for rec in &large {
+        temp_paths.push(write_temp_chunk(config, bucket, &rec.hash, rec.data)?);
+    }
+
+    let mut conn = writer.lock().unwrap();
     let mut small_inserted = 0;
     let mut large_inserted = 0;
 
@@ -725,9 +746,11 @@ fn do_put_chunks(
     if !small.is_empty() {
         let tx = conn.transaction()?;
         for rec in &small {
+            // Someone else may have stored it since the first check
             let inserted = tx.execute(
-                "INSERT OR IGNORE INTO chunks (bucket, hash, size, time, has_content) \
-                 VALUES (?, ?, ?, strftime('%s', 'now'), TRUE)",
+                "INSERT INTO chunks (bucket, hash, size, time, has_content) \
+                 SELECT ?1, ?2, ?3, strftime('%s', 'now'), TRUE \
+                 WHERE NOT EXISTS (SELECT 1 FROM chunks WHERE bucket=?1 AND hash=?2)",
                 params![bucket_id, rec.hash, rec.size as i64],
             )?;
             if inserted > 0 {
@@ -742,9 +765,11 @@ fn do_put_chunks(
         tx.commit()?;
     }
 
-    // Insert large chunks via temp-file + rename.
-    for rec in &large {
-        if store_chunk_on_disk(conn, config, bucket, bucket_id, &rec.hash, rec.data)? {
+    // Move large chunks into place.
+    for (rec, temp_path) in large.iter().zip(&temp_paths) {
+        if commit_chunk_file(
+            &mut conn, config, bucket, bucket_id, &rec.hash, rec.size, temp_path,
+        )? {
             large_inserted += 1;
         }
     }
@@ -865,26 +890,24 @@ async fn handle_delete_chunk(
         "Bad chunk"
     );
     let bucket_id = ensure_bucket(&state, &bucket)?;
-    let state2 = Arc::clone(&state);
+    let token = lease_token(&req);
     let bucket2 = bucket.clone();
     let chunk2 = chunk.clone();
     let count = tryfut!(
-        tokio::task::spawn_blocking(move || {
-            let hash = chunk2.as_str().to_string();
-            do_delete_chunks(
-                &mut state2.conn.lock().unwrap(),
-                &bucket2,
-                bucket_id,
-                &[hash.as_str()],
-                &state2.config,
-            )
+        locked(&state, move |state, conn, leases| {
+            if !leases.holds_frozen(&bucket2, &token, Instant::now()) {
+                return Ok(Err(NOT_FROZEN));
+            }
+            do_delete_chunks(conn, &bucket2, bucket_id, &[&chunk2], &state.config).map(Ok)
         })
-        .await
-        .map_err(|_| crate::error::Error::Server("blocking task panicked"))
-        .and_then(|r| r),
+        .await,
         StatusCode::INTERNAL_SERVER_ERROR,
         "do_delete_chunks failed"
     );
+    let count = match count {
+        Ok(count) => count,
+        Err((code, message)) => return handle_error!(code, message, bucket),
+    };
     state.stat.chunks_deleted.add(count);
     if count != 1 {
         return handle_error!(StatusCode::NOT_FOUND, "Missing chunk", "");
@@ -911,6 +934,7 @@ async fn handle_delete_chunks(
     );
 
     let mut v = Vec::new();
+    let token = lease_token(&req);
     let mut body = req.into_body();
 
     while let Some(frame) = body.frame().await {
@@ -933,25 +957,23 @@ async fn handle_delete_chunks(
         chunks.len()
     };
     let bucket_id = ensure_bucket(&state, &bucket)?;
-    let state2 = Arc::clone(&state);
     let bucket2 = bucket.clone();
     let count = tryfut!(
-        tokio::task::spawn_blocking(move || {
+        locked(&state, move |state, conn, leases| {
+            if !leases.holds_frozen(&bucket2, &token, Instant::now()) {
+                return Ok(Err(NOT_FROZEN));
+            }
             let chunks: Vec<&str> = s.split('\0').collect();
-            do_delete_chunks(
-                &mut state2.conn.lock().unwrap(),
-                &bucket2,
-                bucket_id,
-                &chunks,
-                &state2.config,
-            )
+            do_delete_chunks(conn, &bucket2, bucket_id, &chunks, &state.config).map(Ok)
         })
-        .await
-        .map_err(|_| crate::error::Error::Server("blocking task panicked"))
-        .and_then(|r| r),
+        .await,
         StatusCode::INTERNAL_SERVER_ERROR,
         "do_delete_chunks failed"
     );
+    let count = match count {
+        Ok(count) => count,
+        Err((code, message)) => return handle_error!(code, message, bucket),
+    };
     state.stat.chunks_deleted.add(count);
     if count != chunk_count {
         return handle_error!(StatusCode::NOT_FOUND, "Missing chunk", "");
@@ -1355,6 +1377,17 @@ async fn handle_put_root(
 
     state.stat.put_root_count.inc();
 
+    // The deletion sequence number the client's cache was synced to when it started. Older clients
+    // do not send it.
+    let synced: Option<i64> = match req.headers().get(DELETED_SEQ_HEADER) {
+        Some(v) => Some(tryfut!(
+            v.to_str().unwrap_or_default().parse(),
+            StatusCode::BAD_REQUEST,
+            "Bad sequence number"
+        )),
+        None => None,
+    };
+
     let mut body = req.into_body();
     let mut v = Vec::new();
     while let Some(chunk) = body.frame().await {
@@ -1375,23 +1408,54 @@ async fn handle_put_root(
         "Bad bucket"
     );
 
-    let state2 = Arc::clone(&state);
     let bucket2 = bucket.clone();
     let host2 = host.clone();
-    tryfut!(
-        tokio::task::spawn_blocking(move || -> crate::error::Result<()> {
-            state2.conn.lock().unwrap().execute(
+    let inserted = tryfut!(
+        locked(&state, move |state, conn, leases| {
+            if leases.is_frozen(&bucket2, Instant::now()) {
+                // Clients retry on this status
+                return Ok(Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Bucket is frozen for maintenance",
+                )));
+            }
+            let bucket_id = lookup_bucket(state, &bucket2);
+            // The client may refer to chunks which have been deleted since it saw them
+            if let Some(synced) = synced {
+                let latest = match bucket_id {
+                    Some(bucket_id) => do_delete_status(conn, bucket_id)?.0,
+                    None => 0,
+                };
+                if latest != synced {
+                    return Ok(Err((
+                        StatusCode::CONFLICT,
+                        "Chunks have been deleted since the backup started",
+                    )));
+                }
+            }
+            let stored = match bucket_id {
+                Some(bucket_id) => chunk_is_stored(conn, &state.config, &bucket2, bucket_id, &s)?,
+                None => false,
+            };
+            if !stored {
+                return Ok(Err((
+                    StatusCode::PRECONDITION_FAILED,
+                    "The listing is not stored",
+                )));
+            }
+            conn.execute(
                 "INSERT INTO roots (bucket, host, time, hash) VALUES (?, ?, strftime('%s', 'now'), ?)",
                 params![&bucket2, &host2, &s],
             )?;
-            Ok(())
+            Ok(Ok(()))
         })
-        .await
-        .map_err(|_| crate::error::Error::Server("blocking task panicked"))
-        .and_then(|r| r),
+        .await,
         StatusCode::INTERNAL_SERVER_ERROR,
         "Insert failed",
     );
+    if let Err((code, message)) = inserted {
+        return handle_error!(code, message, bucket);
+    }
     info!(
         "{}:{}: put root {}/{} success",
         file!(),
@@ -1420,22 +1484,27 @@ async fn handle_delete_root(
 
     state.stat.delete_root_count.inc();
 
-    let state2 = Arc::clone(&state);
+    let token = lease_token(&req);
     let bucket2 = bucket.clone();
     let root2 = root.clone();
     let rows = tryfut!(
-        tokio::task::spawn_blocking(move || -> crate::error::Result<usize> {
-            Ok(state2.conn.lock().unwrap().execute(
+        locked(&state, move |_, conn, leases| {
+            if !leases.holds(&bucket2, &token, Instant::now()) {
+                return Ok(Err(NO_LEASE));
+            }
+            Ok(Ok(conn.execute(
                 "DELETE FROM roots WHERE bucket=? AND id=?",
                 params![bucket2, root2],
-            )?)
+            )?))
         })
-        .await
-        .map_err(|_| crate::error::Error::Server("blocking task panicked"))
-        .and_then(|r| r),
+        .await,
         StatusCode::INTERNAL_SERVER_ERROR,
         "Query failed"
     );
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err((code, message)) => return handle_error!(code, message, bucket),
+    };
     match rows {
         0 => handle_error!(StatusCode::NOT_FOUND, "Not found", ""),
         _ => {
@@ -1449,6 +1518,359 @@ async fn handle_delete_root(
             ok_message(None)
         }
     }
+}
+
+/// The header carrying the token of a maintenance lease
+const LEASE_HEADER: &str = "X-Mbackup-Lease";
+
+/// The header of a new root carrying the deletion sequence number the client is synced to
+const DELETED_SEQ_HEADER: &str = "X-Mbackup-Deleted-Seq";
+
+/// The status and message to reject a request with
+type Rejection = (StatusCode, &'static str);
+
+const NO_LEASE: Rejection = (StatusCode::LOCKED, "Maintenance lease required");
+const NOT_FROZEN: Rejection = (StatusCode::LOCKED, "Maintenance lease and freeze required");
+
+fn lease_token(req: &Request<Incoming>) -> String {
+    req.headers()
+        .get(LEASE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Run `f` on a blocking thread with the writer connection locked. Everything which changes
+/// leases, or depends on them, goes through this, so it cannot interleave with the writes the
+/// leases protect.
+async fn locked<T: Send + 'static>(
+    state: &Arc<State>,
+    f: impl FnOnce(&State, &mut rusqlite::Connection, &mut Leases) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let state = Arc::clone(state);
+    tokio::task::spawn_blocking(move || {
+        let mut conn = state.conn.lock().unwrap();
+        let mut leases = state.leases.lock().unwrap();
+        f(&state, &mut conn, &mut leases)
+    })
+    .await
+    .map_err(|_| Error::Server("blocking task panicked"))
+    .and_then(|r| r)
+}
+
+/// Check that a chunk is known and that its data is present
+fn chunk_is_stored(
+    conn: &rusqlite::Connection,
+    config: &Config,
+    bucket: &str,
+    bucket_id: i64,
+    hash: &str,
+) -> Result<bool> {
+    let row: Option<(i64, Option<bool>)> = conn
+        .query_row(
+            "SELECT size, has_content FROM chunks WHERE bucket=? AND hash=? LIMIT 1",
+            params![bucket_id, hash],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        None => false,
+        Some((_, Some(true))) => true,
+        Some((size, _)) => std::fs::metadata(chunk_path(&config.data_dir, bucket, hash))
+            .is_ok_and(|md| md.len() == size as u64),
+    })
+}
+
+/// Point the root `id` at the listing `new`, provided it still points at `old`
+fn do_swap_root(
+    state: &State,
+    conn: &mut rusqlite::Connection,
+    bucket: &str,
+    id: i64,
+    old: &str,
+    new: &str,
+) -> Result<std::result::Result<(), Rejection>> {
+    let current: Option<String> = conn
+        .query_row(
+            "SELECT hash FROM roots WHERE bucket=? AND id=?",
+            params![bucket, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(current) = current else {
+        return Ok(Err((StatusCode::NOT_FOUND, "No such root")));
+    };
+    // A retry of a swap which already happened
+    if current == new {
+        return Ok(Ok(()));
+    }
+    if current != old {
+        return Ok(Err((StatusCode::CONFLICT, "Root has changed")));
+    }
+    let stored = match lookup_bucket(state, bucket) {
+        Some(bucket_id) => chunk_is_stored(conn, &state.config, bucket, bucket_id, new)?,
+        None => false,
+    };
+    if !stored {
+        return Ok(Err((
+            StatusCode::PRECONDITION_FAILED,
+            "New listing is not stored",
+        )));
+    }
+    // The old data may be deleted right after this, so it must survive a power failure
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    let updated = conn.execute("UPDATE roots SET hash=? WHERE id=?", params![new, id]);
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    updated?;
+    Ok(Ok(()))
+}
+
+async fn handle_swap_root(
+    bucket: String,
+    root: String,
+    req: Request<Incoming>,
+    state: Arc<State>,
+) -> ResponseFuture {
+    if let Err(res) = check_auth(&req, &state, AccessType::Delete) {
+        warn!("Unauthorized access for swap root {bucket}");
+        return res;
+    }
+    tryfut!(
+        check_hash(bucket.as_ref()),
+        StatusCode::BAD_REQUEST,
+        "Bad bucket"
+    );
+    let id: i64 = tryfut!(root.parse(), StatusCode::BAD_REQUEST, "Bad root");
+    let token = lease_token(&req);
+
+    let mut body = req.into_body();
+    let mut v = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let chunk = match frame?.into_data() {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        v.extend_from_slice(&chunk);
+        if v.len() > 1024 {
+            return handle_error!(StatusCode::BAD_REQUEST, "Content too long", "");
+        }
+    }
+    let s = tryfut!(String::from_utf8(v), StatusCode::BAD_REQUEST, "Bad body");
+    let Some((old, new)) = s.split_once('\0') else {
+        return handle_error!(StatusCode::BAD_REQUEST, "Bad body", "");
+    };
+    tryfut!(check_hash(old), StatusCode::BAD_REQUEST, "Bad old hash");
+    tryfut!(check_hash(new), StatusCode::BAD_REQUEST, "Bad new hash");
+
+    let (old, new) = (old.to_string(), new.to_string());
+    let bucket2 = bucket.clone();
+    let swapped = tryfut!(
+        locked(&state, move |state, conn, leases| {
+            if !leases.holds(&bucket2, &token, Instant::now()) {
+                return Ok(Err(NO_LEASE));
+            }
+            // A prune may be about to delete chunks only the new listing refers to
+            if leases.is_frozen(&bucket2, Instant::now()) {
+                return Ok(Err((StatusCode::CONFLICT, "Bucket is being pruned")));
+            }
+            do_swap_root(state, conn, &bucket2, id, &old, &new)
+        })
+        .await,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Swap failed"
+    );
+    if let Err((code, message)) = swapped {
+        return handle_error!(code, message, bucket);
+    }
+    info!(
+        "{}:{}: swap root {}/{} to {} success",
+        file!(),
+        line!(),
+        bucket,
+        id,
+        s.replace('\0', " -> ")
+    );
+    ok_message(None)
+}
+
+/// Acquire, renew, release or freeze the maintenance lease of a bucket
+async fn handle_lease(
+    bucket: String,
+    freeze: bool,
+    req: Request<Incoming>,
+    state: Arc<State>,
+) -> ResponseFuture {
+    if let Err(res) = check_auth(&req, &state, AccessType::Delete) {
+        warn!("Unauthorized access for maintenance {bucket}");
+        return res;
+    }
+    tryfut!(
+        check_hash(bucket.as_ref()),
+        StatusCode::BAD_REQUEST,
+        "Bad bucket"
+    );
+    let method = req.method().clone();
+    let mut token = lease_token(&req);
+    if method == Method::POST && !freeze {
+        let mut random = [0u8; 32];
+        tryfut!(
+            SysRng.try_fill_bytes(&mut random),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Random failed"
+        );
+        token = hex::encode(random);
+    }
+
+    let bucket2 = bucket.clone();
+    let result = tryfut!(
+        locked(&state, move |_, _, leases| {
+            let now = Instant::now();
+            let ok = match (&method, freeze) {
+                (&Method::POST, false) => {
+                    return Ok(if leases.acquire(&bucket2, &token, now) {
+                        Ok(token)
+                    } else {
+                        Err((StatusCode::CONFLICT, "Lease is held by someone else"))
+                    });
+                }
+                (&Method::PUT, false) => leases.renew(&bucket2, &token, now),
+                (&Method::DELETE, false) => leases.release(&bucket2, &token, now),
+                (&Method::POST, true) => {
+                    if leases.holds(&bucket2, &token, now) && leases.is_frozen(&bucket2, now) {
+                        return Ok(Err((StatusCode::CONFLICT, "Already frozen")));
+                    }
+                    leases.freeze(&bucket2, &token, now)
+                }
+                (&Method::PUT, true) => leases.renew_freeze(&bucket2, &token, now),
+                (&Method::DELETE, true) => leases.unfreeze(&bucket2, &token, now),
+                _ => return Ok(Err((StatusCode::NOT_FOUND, "Not found"))),
+            };
+            Ok(if ok { Ok(String::new()) } else { Err(NO_LEASE) })
+        })
+        .await,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Lease operation failed"
+    );
+    match result {
+        Ok(body) => ok_message(Some(body)),
+        Err((code, message)) => handle_error!(code, message, bucket),
+    }
+}
+
+/// Delete large chunk files which have no row in the DB, and old temp files. Such files are left
+/// behind if the server dies, or a file cannot be removed, at the wrong moment. Returns the
+/// number of files removed.
+fn remove_orphans(state: &State, bucket: &str) -> Result<usize> {
+    let entries = |path: &str| -> Result<Vec<std::fs::DirEntry>> {
+        match std::fs::read_dir(path) {
+            Ok(dir) => dir
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|_| Error::Server("Unable to list folder")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(_) => Err(Error::Server("Unable to list folder")),
+        }
+    };
+    let remove = |path: std::path::PathBuf| -> Result<usize> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(1),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(_) => Err(Error::Server("Delete failed")),
+        }
+    };
+
+    let mut removed = 0;
+    if let Some(bucket_id) = lookup_bucket(state, bucket) {
+        for prefix in 0..=255u8 {
+            let prefix = format!("{prefix:02x}");
+            // Locked, as files are moved into place before their rows are inserted
+            let mut conn = state.conn.lock().unwrap();
+            for entry in entries(&format!(
+                "{}/data/{}/{}",
+                state.config.data_dir, bucket, prefix
+            ))? {
+                let hash = format!("{}{}", prefix, entry.file_name().to_string_lossy());
+                if check_hash(&hash).is_ok() && !do_check_chunk_exists(&mut conn, bucket_id, &hash)?
+                {
+                    removed += remove(entry.path())?;
+                }
+            }
+        }
+    }
+
+    for entry in entries(&format!("{}/data/upload/{}", state.config.data_dir, bucket))? {
+        // Recent files may belong to uploads in progress
+        let old = entry
+            .metadata()
+            .and_then(|md| md.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(24 * 60 * 60));
+        if old {
+            removed += remove(entry.path())?;
+        }
+    }
+    Ok(removed)
+}
+
+/// Make earlier deletes effective on disk
+async fn handle_cleanup(
+    bucket: String,
+    req: Request<Incoming>,
+    state: Arc<State>,
+) -> ResponseFuture {
+    if let Err(res) = check_auth(&req, &state, AccessType::Delete) {
+        warn!("Unauthorized access for cleanup {bucket}");
+        return res;
+    }
+    tryfut!(
+        check_hash(bucket.as_ref()),
+        StatusCode::BAD_REQUEST,
+        "Bad bucket"
+    );
+    let token = lease_token(&req);
+    let bucket2 = bucket.clone();
+    let held = tryfut!(
+        locked(&state, move |_, _, leases| {
+            Ok(leases.holds(&bucket2, &token, Instant::now()))
+        })
+        .await,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Lease check failed"
+    );
+    if !held {
+        return handle_error!(NO_LEASE.0, NO_LEASE.1, bucket);
+    }
+
+    let state2 = Arc::clone(&state);
+    let bucket2 = bucket.clone();
+    let (removed, busy) = tryfut!(
+        tokio::task::spawn_blocking(move || -> Result<(usize, bool)> {
+            let removed = remove_orphans(&state2, &bucket2)?;
+            // Deleted content is also present in the WAL until it has been truncated
+            let busy: i64 = state2.conn.lock().unwrap().query_row(
+                "PRAGMA wal_checkpoint(TRUNCATE)",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok((removed, busy != 0))
+        })
+        .await
+        .map_err(|_| Error::Server("blocking task panicked"))
+        .and_then(|r| r),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "Cleanup failed"
+    );
+    info!(
+        "{}:{}: cleanup {} removed {} orphaned files",
+        file!(),
+        line!(),
+        bucket,
+        removed
+    );
+    if busy {
+        warn!("Unable to truncate the WAL as the database is busy");
+    }
+    ok_message(Some(format!("{removed} {}", u8::from(busy))))
 }
 
 async fn handle_get_metrics(req: Request<Incoming>, state: Arc<State>) -> ResponseFuture {
@@ -1624,6 +2046,18 @@ pub async fn backup_serve(req: Request<Incoming>, state: Arc<State>) -> Response
         handle_put_root(path[2].clone(), path[3].clone(), req, state).await
     } else if req.method() == Method::DELETE && path.len() == 4 && path[1] == "roots" {
         handle_delete_root(path[2].clone(), path[3].clone(), req, state).await
+    } else if req.method() == Method::POST && path.len() == 4 && path[1] == "roots" {
+        handle_swap_root(path[2].clone(), path[3].clone(), req, state).await
+    } else if path.len() == 3 && path[1] == "maintenance" {
+        handle_lease(path[2].clone(), false, req, state).await
+    } else if path.len() == 4 && path[1] == "maintenance" && path[3] == "freeze" {
+        handle_lease(path[2].clone(), true, req, state).await
+    } else if req.method() == Method::POST
+        && path.len() == 4
+        && path[1] == "maintenance"
+        && path[3] == "cleanup"
+    {
+        handle_cleanup(path[2].clone(), req, state).await
     } else if req.method() == Method::GET && path.len() == 2 && path[1] == "metrics" {
         handle_get_metrics(req, state).await
     } else {

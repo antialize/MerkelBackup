@@ -5,6 +5,7 @@ use std::sync::RwLock;
 use std::sync::{Arc, Mutex};
 
 use crate::config::Config;
+use crate::lease::Leases;
 use crate::read_pool::ReadConnectionPool;
 
 #[derive(Default)]
@@ -64,6 +65,8 @@ pub struct State {
     /// Used by read-only handlers (has_chunks, get_chunk, get_status, get_roots, list_chunks).
     pub read_pool: Arc<ReadConnectionPool>,
     pub buckets: RwLock<HashMap<String, i64>>,
+    /// Only lock this while holding `conn`, see the `locked` function in the handler
+    pub leases: Mutex<Leases>,
     pub stat: Stat,
 }
 
@@ -175,6 +178,9 @@ pub fn setup_db(conf: &Config) -> Connection {
     // corruption, and avoids an fsync per commit. Only meaningful on the writer.
     conn.pragma_update(None, "synchronous", "NORMAL")
         .expect("Cannot set synchronous");
+    // Overwrite deleted data, so it does not linger in free pages
+    conn.pragma_update(None, "secure_delete", "ON")
+        .expect("Cannot set secure_delete");
 
     trace!("Creating buckets table");
     // Maps a bucket to a small integer id, so the huge chunks table and its index (and the

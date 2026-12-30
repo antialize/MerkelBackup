@@ -19,7 +19,6 @@ use abi_stable::std_types::RResult::ROk;
 use abi_stable::std_types::RSlice;
 use abi_stable::std_types::RStr;
 use abi_stable::std_types::RString;
-use blake2::Digest;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use log::debug;
 use log::error;
@@ -35,7 +34,7 @@ use rusqlite::{Connection, OptionalExtension, Statement, params};
 
 use merkel_backup_plugin::Result as PResult;
 
-const CHUNK_SIZE: u64 = 64 * 1024 * 1024;
+pub const CHUNK_SIZE: u64 = 64 * 1024 * 1024;
 // Chunks with an encrypted size below this threshold are deferred and sent
 // via the batch PUT /chunks/{bucket} endpoint instead of individual PUTs.
 // The server stores chunks below its own SMALL_SIZE in SQLite and larger ones
@@ -48,8 +47,8 @@ const BATCH_FLUSH_BYTES: usize = 4 * 1024 * 1024;
 const PENDING_VERIFY_FLUSH_THRESHOLD: usize = 50_000;
 // Number of concurrent upload workers (each handles encryption + HTTP independently).
 const N_UPLOAD_WORKERS: usize = 4;
-// If a prune keeps deleting chunks across this many backup passes, stop re-running and warn;
-// the residual is left for the next backup rather than looping forever against a live prune.
+// If a prune keeps deleting chunks across this many backup passes, stop re-running rather than
+// looping forever against a live prune.
 const MAX_CONCURRENT_PRUNE_PASSES: usize = 4;
 
 // Upload pipeline
@@ -343,8 +342,19 @@ fn has_chunks_remote(chunks: &[&str], state: &mut State) -> Result<ChunksResult,
     })?;
     match res.status() {
         reqwest::StatusCode::OK => {
-            let text = res.text()?;
-            Ok(ChunksResult(text))
+            let found = ChunksResult(res.text()?);
+            // Everything a root refers to must be in the cache, or we would not notice when a
+            // prune deletes it
+            let found_set: std::collections::HashSet<&str> = found.iter().collect();
+            for chunk in chunks {
+                if found_set.contains(chunk) {
+                    state.update_remote_stmt.execute(params![chunk])?;
+                } else {
+                    state.insert_absent_stmt.execute(params![chunk])?;
+                }
+            }
+            drop(found_set);
+            Ok(found)
         }
         code => Err(Error::HttpStatus(code)),
     }
@@ -503,10 +513,7 @@ fn send_pending_batch(state: &mut State) -> Result<(), Error> {
 
 fn push_chunk(content: &[u8], state: &mut State) -> Result<String, Error> {
     let now = std::time::Instant::now();
-    let mut hasher = blake2::Blake2b::<digest::consts::U32>::new();
-    hasher.update(state.secrets.seed);
-    hasher.update(content);
-    let hash = hex::encode(hasher.finalize());
+    let hash = state.secrets.chunk_hash(content);
     let t0 = now.elapsed().as_millis();
     let hc = has_chunk(&hash, state, Some(content.len()))?;
     let t1 = now.elapsed().as_millis();
@@ -1159,16 +1166,7 @@ fn flush_pending_verify(state: &mut State) -> Result<(), Error> {
     let mut verified: u64 = 0;
     for batch in chunks.chunks(BATCH_SIZE) {
         let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
-        let found = has_chunks_remote(&refs, state)?;
-        let found_set: std::collections::HashSet<&str> = found.iter().collect();
-        for hash in found.iter() {
-            state.update_remote_stmt.execute(params![hash])?;
-        }
-        for &hash in &refs {
-            if !found_set.contains(hash) {
-                state.insert_absent_stmt.execute(params![hash])?;
-            }
-        }
+        has_chunks_remote(&refs, state)?;
         verified += batch.len() as u64;
         if let Some(ref mut p) = bar {
             p.set(verified);
@@ -1178,6 +1176,50 @@ fn flush_pending_verify(state: &mut State) -> Result<(), Error> {
         p.finish_print(&format!("Verified {} chunks", total));
     }
     Ok(())
+}
+
+/// Store a root. Returns false if the server refuses it, as chunks have been deleted since the
+/// remote cache was brought up to date with `synced`, so the root may refer to some of them.
+fn put_root(state: &mut State, root: &str, synced: Option<i64>) -> Result<bool, Error> {
+    let url = format!(
+        "{}/roots/{}/{}",
+        state.config.server,
+        hex::encode(state.secrets.bucket),
+        state.config.hostname
+    );
+    let res = retry(&mut || {
+        let mut request = state
+            .client
+            .put(&url[..])
+            .basic_auth(&state.config.user, Some(&state.config.password))
+            .body(root.to_string());
+        if let Some(synced) = synced {
+            request = request.header("X-Mbackup-Deleted-Seq", synced);
+        }
+        request.send()
+    })?;
+    match res.status() {
+        reqwest::StatusCode::OK => Ok(true),
+        reqwest::StatusCode::CONFLICT => Ok(false),
+        reqwest::StatusCode::PRECONDITION_FAILED => {
+            // Upload it again the next time
+            state.insert_absent_stmt.execute(params![root])?;
+            Err(Error::Msg(
+                "The server does not have the listing of this backup, please run it again",
+            ))
+        }
+        code => Err(Error::HttpStatus(code)),
+    }
+}
+
+/// Count a pass whose root the server refused, and fail when there have been too many
+fn next_pass(pass: usize) -> Result<usize, Error> {
+    if pass + 1 >= MAX_CONCURRENT_PRUNE_PASSES {
+        return Err(Error::Msg(
+            "A prune kept deleting data during the backup, giving up",
+        ));
+    }
+    Ok(pass + 1)
 }
 
 pub fn run(config: Config, secrets: Secrets, plugins: &mut [PluginBox]) -> Result<(), Error> {
@@ -1304,6 +1346,8 @@ pub fn run(config: Config, secrets: Secrets, plugins: &mut [PluginBox]) -> Resul
 
     let dirs = state.config.backup_dirs.clone();
     let mut pass: usize = 0;
+    // The root of the previous pass, if the server refused to store it
+    let mut refused: Option<String> = None;
     loop {
         // Reset the per-pass accumulators. A no-op on the first pass; on a re-run after a
         // concurrent prune it clears the previous pass so the scan/upload can run again.
@@ -1327,10 +1371,20 @@ pub fn run(config: Config, secrets: Secrets, plugins: &mut [PluginBox]) -> Resul
         let update = update_remote(&conn, &mut state)?;
         if pass > 0 && update.invalidated == 0 {
             // The prune that triggered this re-run deleted nothing this client holds, so the
-            // root stored on the previous pass already references only live chunks.
-            info!("Concurrent prune did not affect this backup; keeping the previous root");
-            break;
+            // root of the previous pass references only live chunks.
+            let Some(root) = refused.take() else {
+                info!("Concurrent prune did not affect this backup; keeping the previous root");
+                break;
+            };
+            info!("Concurrent prune did not affect this backup; storing its root");
+            if put_root(&mut state, &root, update.synced)? {
+                break;
+            }
+            pass = next_pass(pass)?;
+            refused = Some(root);
+            continue;
         }
+        refused = None;
 
         // Spawn upload worker pool with a shared task receiver.
         {
@@ -1488,25 +1542,17 @@ pub fn run(config: Config, secrets: Secrets, plugins: &mut [PluginBox]) -> Resul
             process_upload_result(&mut state, result)?;
         }
 
-        let url = format!(
-            "{}/roots/{}/{}",
-            state.config.server,
-            hex::encode(state.secrets.bucket),
-            state.config.hostname
-        );
+        if !put_root(&mut state, &root, update.synced)? {
+            info!("A prune deleted chunks during the backup, so the root was not stored");
+            pass = next_pass(pass)?;
+            refused = Some(root);
+            continue;
+        }
 
-        check_response(&mut || {
-            state
-                .client
-                .put(&url[..])
-                .basic_auth(&state.config.user, Some(&state.config.password))
-                .body(root.clone())
-                .send()
-        })?;
-
-        // If a prune deleted chunks while this pass ran, the root we just stored may reference a
-        // swept chunk. Re-run: the next update_remote pulls those tombstones, marks the chunks
-        // absent, and the re-scan re-uploads them, which repairs both the new root and this one.
+        // A server which predates the check in put_root stores any root. So if a prune deleted
+        // chunks while this pass ran, the root we just stored may reference a swept chunk. Re-run:
+        // the next update_remote pulls those tombstones, marks the chunks absent, and the re-scan
+        // re-uploads them, which repairs both the new root and this one.
         match update.synced {
             None => break, // legacy server: no tombstone counter to compare against
             Some(synced) => match fetch_delete_latest(&mut state)? {

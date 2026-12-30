@@ -97,6 +97,10 @@ pub struct Config {
     pub hostname: String,
     pub no_atime: bool,
     pub plugin: Vec<Plugin>,
+    /// Folder to cache downloaded data in, used by the commands for rewriting roots and by prune
+    pub cache_dir: String,
+    /// The maximal size of the cache in GiB
+    pub cache_size: u64,
 }
 
 impl Default for Config {
@@ -113,6 +117,8 @@ impl Default for Config {
             hostname: "".to_string(),
             no_atime: true,
             plugin: Default::default(),
+            cache_dir: "".to_string(),
+            cache_size: 10,
         }
     }
 }
@@ -124,12 +130,21 @@ pub struct Secrets {
     pub key: [u8; 32],
 }
 
+impl Secrets {
+    /// The name of a chunk with the given content
+    pub fn chunk_hash(&self, content: &[u8]) -> String {
+        use blake2::Digest;
+        let mut hasher = blake2::Blake2b::<digest::consts::U32>::new();
+        hasher.update(self.seed);
+        hasher.update(content);
+        hex::encode(hasher.finalize())
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("sql")]
     Sql(#[from] rusqlite::Error),
-    #[error("missing row")]
-    MissingRow(),
     #[error("reqwest")]
     Reqwest(#[from] reqwest::Error),
     #[error("http status")]
@@ -162,6 +177,12 @@ pub enum Error {
     Plugin(RBoxError),
     #[error("tombstone {0}")]
     Tombstone(#[from] crate::tombstone::TombstoneError),
+    #[error("json {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("pattern {0}")]
+    Pattern(#[from] glob::PatternError),
+    #[error("{0}")]
+    Text(String),
 }
 
 pub fn retry<F>(f: &mut F) -> Result<reqwest::blocking::Response, reqwest::Error>

@@ -20,6 +20,7 @@ mod config;
 mod error;
 use config::parse_config;
 mod handler;
+mod lease;
 mod read_pool;
 use handler::backup_serve;
 mod state;
@@ -83,6 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         conn,
         read_pool,
         buckets,
+        leases: Default::default(),
         stat: Stat {
             put_chunk_already_there: Default::default(),
             put_chunk_small: Default::default(),
